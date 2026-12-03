@@ -1,0 +1,596 @@
+<#
+.SYNOPSIS
+    Brick Rigs Mod Loader - Manage modpacks and share with friends.
+
+.DESCRIPTION
+    Scans, enables/disables mods, and manages modpacks that can be exported
+    as .zip files for sharing with friends.
+
+.EXAMPLE
+    .\modloader.ps1 scan
+    .\modloader.ps1 enable BrickValley
+    .\modloader.ps1 pack create MyPack -Description "My favorite mods"
+    .\modloader.ps1 pack export MyPack
+    .\modloader.ps1 pack import C:\Downloads\MyPack_modpack.zip
+#>
+
+param(
+    [Parameter(Position=0)]
+    [string]$Command,
+
+    [Parameter(Position=1, ValueFromRemainingArguments)]
+    [string[]]$Arguments
+)
+
+$ErrorActionPreference = "Stop"
+
+$GameDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ModsDir = Join-Path $GameDir "BrickRigs\Mods"
+$UModsDir = Join-Path $GameDir "BrickRigs\Content\Paks\~mods"
+$DataDir = Join-Path $GameDir ".modloader"
+$PacksFile = Join-Path $DataDir "packs.json"
+
+function Ensure-Dirs {
+    if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+    if (-not (Test-Path $UModsDir)) { New-Item -ItemType Directory -Path $UModsDir -Force | Out-Null }
+}
+
+function Load-Packs {
+    if (Test-Path $PacksFile) {
+        return Get-Content $PacksFile -Raw | ConvertFrom-Json
+    }
+    return @{}
+}
+
+function Save-Packs {
+    param($Packs)
+    Ensure-Dirs
+    $Packs | ConvertTo-Json -Depth 10 | Set-Content $PacksFile -Encoding UTF8
+}
+
+function Scan-Mods {
+    $mods = @()
+    if (-not (Test-Path $ModsDir)) { return $mods }
+
+    Get-ChildItem -Path $ModsDir -Directory | Sort-Object Name | ForEach-Object {
+        $modDir = $_
+        $info = [ordered]@{
+            Name        = $modDir.Name
+            Path        = $modDir.FullName
+            Author      = ""
+            Description = ""
+            Version     = ""
+            PakFile     = $null
+        }
+
+        $upluginFile = Join-Path $modDir.FullName "$($modDir.Name).uplugin"
+        if (Test-Path $upluginFile) {
+            try {
+                $meta = Get-Content $upluginFile -Raw | ConvertFrom-Json
+                $info.Author = if ($meta.CreatedBy) { $meta.CreatedBy } else { "" }
+                $info.Description = if ($meta.Description) { $meta.Description } else { "" }
+                $info.Version = if ($meta.VersionName) { $meta.VersionName } else { "" }
+            } catch {}
+        }
+
+        $pakDir = Join-Path $modDir.FullName "Content\Paks\WindowsNoEditor"
+        if (Test-Path $pakDir) {
+            $pak = Get-ChildItem -Path $pakDir -Filter "*.pak" | Select-Object -First 1
+            if ($pak) { $info.PakFile = $pak.FullName }
+        }
+
+        if (-not $info.PakFile) {
+            $pak = Get-ChildItem -Path $modDir.FullName -Filter "*.pak" -Recurse | Select-Object -First 1
+            if ($pak) { $info.PakFile = $pak.FullName }
+        }
+
+        $mods += [PSCustomObject]$info
+    }
+    return $mods
+}
+
+function Get-EnabledMods {
+    $enabled = @()
+    if (Test-Path $UModsDir) {
+        Get-ChildItem -Path $UModsDir -Filter "*.pak" | ForEach-Object {
+            $enabled += $_.BaseName
+        }
+    }
+    return $enabled
+}
+
+function Resolve-PakName {
+    param([string]$ModName)
+    $modDir = Join-Path $ModsDir $ModName
+    if (-not (Test-Path $modDir)) { return $null }
+
+    $pakDir = Join-Path $modDir "Content\Paks\WindowsNoEditor"
+    if (Test-Path $pakDir) {
+        $pak = Get-ChildItem -Path $pakDir -Filter "*.pak" | Select-Object -First 1
+        if ($pak) { return $pak.Name }
+    }
+
+    $pak = Get-ChildItem -Path $modDir -Filter "*.pak" -Recurse | Select-Object -First 1
+    if ($pak) { return $pak.Name }
+    return $null
+}
+
+function Enable-Mod {
+    param([string]$ModName)
+    $modDir = Join-Path $ModsDir $ModName
+    if (-not (Test-Path $modDir)) {
+        Write-Host "  Error: Mod '$ModName' not found." -ForegroundColor Red
+        return $false
+    }
+
+    $pakName = Resolve-PakName $ModName
+    if (-not $pakName) {
+        Write-Host "  Error: No .pak file found for '$ModName'." -ForegroundColor Red
+        return $false
+    }
+
+    $dest = Join-Path $UModsDir $pakName
+    if (Test-Path $dest) {
+        Write-Host "  Mod '$ModName' is already enabled." -ForegroundColor Yellow
+        return $true
+    }
+
+    $pakDir = Join-Path $modDir "Content\Paks\WindowsNoEditor"
+    $src = Join-Path $pakDir $pakName
+    if (-not (Test-Path $src)) {
+        $pak = Get-ChildItem -Path $modDir -Filter $pakName -Recurse | Select-Object -First 1
+        if ($pak) { $src = $pak.FullName }
+    }
+
+    if (-not (Test-Path $src)) {
+        Write-Host "  Error: Cannot locate pak '$pakName'." -ForegroundColor Red
+        return $false
+    }
+
+    Copy-Item -Path $src -Destination $dest -Force
+    Write-Host "  Enabled: $ModName" -ForegroundColor Green
+    return $true
+}
+
+function Disable-Mod {
+    param([string]$ModName)
+    $pakName = Resolve-PakName $ModName
+    if (-not $pakName) {
+        Write-Host "  Error: Cannot find pak for '$ModName'." -ForegroundColor Red
+        return $false
+    }
+
+    $dest = Join-Path $UModsDir $pakName
+    if (Test-Path $dest) {
+        Remove-Item -Path $dest -Force
+        Write-Host "  Disabled: $ModName" -ForegroundColor Yellow
+        return $true
+    } else {
+        Write-Host "  Mod '$ModName' is not enabled." -ForegroundColor DarkGray
+        return $false
+    }
+}
+
+function Show-Help {
+    Write-Host ""
+    Write-Host "Brick Rigs Mod Loader" -ForegroundColor Cyan
+    Write-Host "======================" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "  .\modloader.ps1 scan                   Scan and list all available mods"
+    Write-Host "  .\modloader.ps1 list                   List currently enabled mods"
+    Write-Host "  .\modloader.ps1 enable <mod>           Enable a mod"
+    Write-Host "  .\modloader.ps1 disable <mod>          Disable a mod"
+    Write-Host "  .\modloader.ps1 enable-all             Enable all mods"
+    Write-Host "  .\modloader.ps1 disable-all            Disable all mods"
+    Write-Host ""
+    Write-Host "  Modpack Commands:" -ForegroundColor Cyan
+    Write-Host "  .\modloader.ps1 pack create <name>     Create a modpack from current enabled mods"
+    Write-Host "  .\modloader.ps1 pack list              List saved modpacks"
+    Write-Host "  .\modloader.ps1 pack show <name>       Show mods in a modpack"
+    Write-Host "  .\modloader.ps1 pack delete <name>     Delete a modpack"
+    Write-Host "  .\modloader.ps1 pack load <name>       Load a modpack (swap enabled mods)"
+    Write-Host "  .\modloader.ps1 pack export <name>     Export modpack as .zip for sharing"
+    Write-Host "  .\modloader.ps1 pack import <file>     Import a modpack from .zip"
+    Write-Host ""
+}
+
+# --- Main Logic ---
+
+Ensure-Dirs
+
+if (-not $Command) {
+    Show-Help
+    exit 0
+}
+
+switch ($Command.ToLower()) {
+    "scan" {
+        $mods = Scan-Mods
+        $enabled = Get-EnabledMods
+        Write-Host ""
+        Write-Host "Discovered Mods ($($mods.Count)):" -ForegroundColor Cyan
+
+        if ($mods.Count -eq 0) {
+            Write-Host "  No mods found." -ForegroundColor DarkGray
+        } else {
+            $maxName = ($mods | ForEach-Object { $_.Name.Length } | Measure-Object -Maximum).Maximum
+            if ($maxName -lt 4) { $maxName = 4 }
+            $header = "  {0,-$maxName}  {1,-10} {2,-20} {3,-8}" -f "Mod Name", "Status", "Author", "Ver"
+            Write-Host $header
+            Write-Host ("  " + ("-" * ($maxName + 42)))
+
+            foreach ($m in $mods) {
+                $isEnabled = $enabled -contains $m.Name
+                $status = if ($isEnabled) { "ENABLED" } else { "disabled" }
+                $marker = if ($isEnabled) { "*" } else { " " }
+                $color = if ($isEnabled) { "Green" } else { "White" }
+                $line = "{0} {1,-$maxName}  {2,-10} {3,-20} {4,-8}" -f $marker, $m.Name, $status, $m.Author, $m.Version
+                Write-Host $line -ForegroundColor $color
+            }
+        }
+        Write-Host ""
+        Write-Host "  Enabled: $($enabled.Count) | Total: $($mods.Count)"
+        Write-Host ""
+    }
+
+    "list" {
+        $enabled = Get-EnabledMods
+        if ($enabled.Count -eq 0) {
+            Write-Host "`n  No mods currently enabled.`n"
+            exit 0
+        }
+        $mods = Scan-Mods
+        $modLookup = @{}
+        foreach ($m in $mods) { $modLookup[$m.Name] = $m }
+
+        Write-Host "`nEnabled Mods ($($enabled.Count)):" -ForegroundColor Cyan
+        foreach ($name in ($enabled | Sort-Object)) {
+            $info = $modLookup[$name]
+            $extra = ""
+            if ($info -and $info.Author) { $extra += " by $($info.Author)" }
+            if ($info -and $info.Version) { $extra += " v$($info.Version)" }
+            Write-Host "  * $name$extra"
+        }
+        Write-Host ""
+    }
+
+    "enable" {
+        if ($Arguments.Count -eq 0) {
+            Write-Host "  Usage: .\modloader.ps1 enable <modname> [<modname2> ...]" -ForegroundColor Yellow
+            exit 1
+        }
+        foreach ($mod in $Arguments) {
+            Enable-Mod $mod
+        }
+    }
+
+    "disable" {
+        if ($Arguments.Count -eq 0) {
+            Write-Host "  Usage: .\modloader.ps1 disable <modname> [<modname2> ...]" -ForegroundColor Yellow
+            exit 1
+        }
+        foreach ($mod in $Arguments) {
+            Disable-Mod $mod
+        }
+    }
+
+    "enable-all" {
+        $mods = Scan-Mods
+        $count = 0
+        foreach ($m in $mods) {
+            if (Enable-Mod $m.Name) { $count++ }
+        }
+        Write-Host "`n  $count mod(s) enabled."
+    }
+
+    "disable-all" {
+        $enabled = Get-EnabledMods
+        foreach ($name in ($enabled | Sort-Object)) {
+            Disable-Mod $name
+        }
+        Write-Host "`n  $($enabled.Count) mod(s) disabled."
+    }
+
+    "pack" {
+        if ($Arguments.Count -eq 0) {
+            Write-Host "`n  Modpack commands: create, list, show, delete, load, export, import" -ForegroundColor Yellow
+            exit 1
+        }
+
+        $subCommand = $Arguments[0].ToLower()
+        $subArgs = if ($Arguments.Count -gt 1) { $Arguments[1..($Arguments.Count-1)] } else { @() }
+
+        switch ($subCommand) {
+            "create" {
+                if ($subArgs.Count -eq 0) {
+                    Write-Host "  Usage: .\modloader.ps1 pack create <name> [-Description 'text']" -ForegroundColor Yellow
+                    exit 1
+                }
+                $packName = $subArgs[0]
+                $packs = Load-Packs
+                if ($packs.PSObject.Properties.Name -contains $packName) {
+                    Write-Host "  Error: Pack '$packName' already exists. Delete it first." -ForegroundColor Red
+                    exit 1
+                }
+
+                $enabled = Get-EnabledMods
+                $desc = ""
+                $descIdx = $subArgs.IndexOf("-Description")
+                if ($descIdx -ge 0 -and $descIdx + 1 -lt $subArgs.Count) {
+                    $desc = $subArgs[$descIdx + 1]
+                }
+
+                $newPack = [PSCustomObject]@{
+                    mods = @($enabled)
+                    description = $desc
+                }
+
+                if ($packs.PSObject.Properties.Name -contains $packName) {
+                    $packs.$packName = $newPack
+                } else {
+                    $packs | Add-Member -NotePropertyName $packName -NotePropertyValue $newPack
+                }
+                Save-Packs $packs
+                Write-Host "`n  Created pack '$packName' with $($enabled.Count) mod(s)." -ForegroundColor Green
+                if ($desc) { Write-Host "  Description: $desc" }
+                Write-Host ""
+            }
+
+            "list" {
+                $packs = Load-Packs
+                $names = @($packs.PSObject.Properties.Name)
+                if ($names.Count -eq 0) {
+                    Write-Host "`n  No modpacks saved yet. Create one with: .\modloader.ps1 pack create <name>`n"
+                    exit 0
+                }
+                Write-Host "`nSaved Modpacks ($($names.Count)):" -ForegroundColor Cyan
+                foreach ($name in ($names | Sort-Object)) {
+                    $info = $packs.$name
+                    $modCount = if ($info.mods) { @($info.mods).Count } else { 0 }
+                    $desc = if ($info.description) { $info.description } else { "" }
+                    $descStr = if ($desc) { " - `"$desc`"" } else { "" }
+                    Write-Host ("  {0,-30} {1,3} mod(s){2}" -f $name, $modCount, $descStr)
+                }
+                Write-Host ""
+            }
+
+            "show" {
+                if ($subArgs.Count -eq 0) {
+                    Write-Host "  Usage: .\modloader.ps1 pack show <name>" -ForegroundColor Yellow
+                    exit 1
+                }
+                $packName = $subArgs[0]
+                $packs = Load-Packs
+                if ($packs.PSObject.Properties.Name -notcontains $packName) {
+                    Write-Host "  Error: Pack '$packName' not found." -ForegroundColor Red
+                    exit 1
+                }
+                $info = $packs.$packName
+                $desc = if ($info.description) { $info.description } else { "" }
+                Write-Host "`nModpack: $packName" -ForegroundColor Cyan
+                if ($desc) { Write-Host "Description: $desc" }
+                $modsList = @($info.mods)
+                Write-Host "Mods ($($modsList.Count)):"
+                foreach ($m in $modsList) { Write-Host "  - $m" }
+                Write-Host ""
+            }
+
+            "delete" {
+                if ($subArgs.Count -eq 0) {
+                    Write-Host "  Usage: .\modloader.ps1 pack delete <name>" -ForegroundColor Yellow
+                    exit 1
+                }
+                $packName = $subArgs[0]
+                $packs = Load-Packs
+                if ($packs.PSObject.Properties.Name -notcontains $packName) {
+                    Write-Host "  Error: Pack '$packName' not found." -ForegroundColor Red
+                    exit 1
+                }
+                $packs.PSObject.Properties.Remove($packName)
+                Save-Packs $packs
+                Write-Host "  Deleted pack '$packName'." -ForegroundColor Yellow
+            }
+
+            "load" {
+                if ($subArgs.Count -eq 0) {
+                    Write-Host "  Usage: .\modloader.ps1 pack load <name>" -ForegroundColor Yellow
+                    exit 1
+                }
+                $packName = $subArgs[0]
+                $packs = Load-Packs
+                if ($packs.PSObject.Properties.Name -notcontains $packName) {
+                    Write-Host "  Error: Pack '$packName' not found." -ForegroundColor Red
+                    exit 1
+                }
+                $info = $packs.$packName
+                $modsList = @($info.mods)
+
+                Write-Host "`nLoading pack '$packName' ($($modsList.Count) mod(s))..." -ForegroundColor Cyan
+
+                $currentlyEnabled = Get-EnabledMods
+                foreach ($name in $currentlyEnabled) {
+                    if ($modsList -notcontains $name) {
+                        Disable-Mod $name
+                    }
+                }
+
+                $count = 0
+                foreach ($m in $modsList) {
+                    if (Enable-Mod $m) { $count++ }
+                }
+                Write-Host "`n  Pack '$packName' loaded: $count mod(s) enabled.`n" -ForegroundColor Green
+            }
+
+            "export" {
+                if ($subArgs.Count -eq 0) {
+                    Write-Host "  Usage: .\modloader.ps1 pack export <name> [-Output path]" -ForegroundColor Yellow
+                    exit 1
+                }
+                $packName = $subArgs[0]
+                $packs = Load-Packs
+                if ($packs.PSObject.Properties.Name -notcontains $packName) {
+                    Write-Host "  Error: Pack '$packName' not found." -ForegroundColor Red
+                    exit 1
+                }
+
+                $outputIdx = $subArgs.IndexOf("-Output")
+                $outputPath = if ($outputIdx -ge 0 -and $outputIdx + 1 -lt $subArgs.Count) {
+                    $subArgs[$outputIdx + 1]
+                } else {
+                    "${packName}_modpack.zip"
+                }
+
+                $info = $packs.$packName
+                $modsList = @($info.mods)
+
+                Write-Host "`nExporting pack '$packName'..." -ForegroundColor Cyan
+
+                $tempDir = Join-Path $env:TEMP "brickloader_export_$(Get-Random)"
+                $packMeta = @{
+                    pack_name = $packName
+                    description = if ($info.description) { $info.description } else { "" }
+                    mods = @()
+                }
+
+                foreach ($modName in $modsList) {
+                    $modDir = Join-Path $ModsDir $modName
+                    if (-not (Test-Path $modDir)) {
+                        Write-Host "  Warning: Mod '$modName' not found, skipping." -ForegroundColor Yellow
+                        continue
+                    }
+
+                    $pakName = Resolve-PakName $modName
+                    if (-not $pakName) {
+                        Write-Host "  Warning: No pak for '$modName', skipping." -ForegroundColor Yellow
+                        continue
+                    }
+
+                    $modTempDir = Join-Path $tempDir "mods\$modName"
+                    New-Item -ItemType Directory -Path $modTempDir -Force | Out-Null
+
+                    $pakDir = Join-Path $modDir "Content\Paks\WindowsNoEditor"
+                    $src = Join-Path $pakDir $pakName
+                    if (-not (Test-Path $src)) {
+                        $found = Get-ChildItem -Path $modDir -Filter $pakName -Recurse | Select-Object -First 1
+                        if ($found) { $src = $found.FullName }
+                    }
+
+                    if (Test-Path $src) {
+                        Copy-Item -Path $src -Destination (Join-Path $modTempDir $pakName) -Force
+                        $packMeta.mods += $modName
+                        Write-Host "  Packed: $modName" -ForegroundColor Green
+                    } else {
+                        Write-Host "  Warning: Pak not found for '$modName', skipping." -ForegroundColor Yellow
+                    }
+                }
+
+                # Write modpack.json
+                $packMeta | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $tempDir "modpack.json") -Encoding UTF8
+
+                # Create zip
+                if (Test-Path $outputPath) { Remove-Item $outputPath -Force }
+                Compress-Archive -Path (Join-Path $tempDir "*") -DestinationPath $outputPath
+
+                $sizeMB = [math]::Round((Get-Item $outputPath).Length / 1MB, 1)
+                Write-Host "`n  Exported: $outputPath ($sizeMB MB)" -ForegroundColor Green
+                Write-Host "  Share this file with your friends!"
+                Write-Host "  They can import with: .\modloader.ps1 pack import $outputPath`n"
+
+                Remove-Item -Recurse -Force $tempDir
+            }
+
+            "import" {
+                if ($subArgs.Count -eq 0) {
+                    Write-Host "  Usage: .\modloader.ps1 pack import <file.zip>" -ForegroundColor Yellow
+                    exit 1
+                }
+                $importPath = $subArgs[0]
+                if (-not (Test-Path $importPath)) {
+                    Write-Host "  Error: File '$importPath' not found." -ForegroundColor Red
+                    exit 1
+                }
+
+                Write-Host "`nImporting modpack from $importPath..." -ForegroundColor Cyan
+
+                $tempDir = Join-Path $env:TEMP "brickloader_import_$(Get-Random)"
+                New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+                Expand-Archive -Path $importPath -DestinationPath $tempDir -Force
+
+                $metaFile = Join-Path $tempDir "modpack.json"
+                if (-not (Test-Path $metaFile)) {
+                    Write-Host "  Error: Invalid modpack file (missing modpack.json)." -ForegroundColor Red
+                    Remove-Item -Recurse -Force $tempDir
+                    exit 1
+                }
+
+                $packMeta = Get-Content $metaFile -Raw | ConvertFrom-Json
+                $packName = if ($packMeta.pack_name) { $packMeta.pack_name } else { [System.IO.Path]::GetFileNameWithoutExtension($importPath) }
+                $desc = if ($packMeta.description) { $packMeta.description } else { "" }
+                $modsList = @($packMeta.mods)
+
+                Write-Host "  Pack: $packName"
+                if ($desc) { Write-Host "  Description: $desc" }
+                Write-Host "  Mods: $($modsList.Count)"
+
+                foreach ($modName in $modsList) {
+                    $modDir = Join-Path $ModsDir $modName
+                    New-Item -ItemType Directory -Path $modDir -Force | Out-Null
+
+                    $contentDir = Join-Path $modDir "Content\Paks\WindowsNoEditor"
+                    New-Item -ItemType Directory -Path $contentDir -Force | Out-Null
+
+                    $pakFiles = Get-ChildItem -Path $tempDir -Filter "*.pak" -Recurse |
+                        Where-Object { $_.DirectoryName -like "*$modName*" }
+
+                    foreach ($pak in $pakFiles) {
+                        Copy-Item -Path $pak.FullName -Destination (Join-Path $contentDir $pak.Name) -Force
+                        Write-Host "  Extracted: $modName/$($pak.Name)" -ForegroundColor Green
+                    }
+
+                    # Create uplugin if not present
+                    $upluginFile = Join-Path $modDir "$modName.uplugin"
+                    if (-not (Test-Path $upluginFile)) {
+                        $uplugin = @{
+                            FileVersion = 3
+                            Version = 1
+                            VersionName = "1.0"
+                            FriendlyName = $modName
+                            Description = ""
+                            Category = "Mod"
+                            CanContainContent = $true
+                            Installed = $false
+                        } | ConvertTo-Json -Depth 3
+                        Set-Content -Path $upluginFile -Value $uplugin -Encoding UTF8
+                    }
+                }
+
+                $packs = Load-Packs
+                $newPack = [PSCustomObject]@{
+                    mods = @($modsList)
+                    description = $desc
+                }
+                if ($packs.PSObject.Properties.Name -contains $packName) {
+                    $packs.$packName = $newPack
+                } else {
+                    $packs | Add-Member -NotePropertyName $packName -NotePropertyValue $newPack
+                }
+                Save-Packs $packs
+
+                Remove-Item -Recurse -Force $tempDir
+
+                Write-Host "`n  Imported pack '$packName' with $($modsList.Count) mod(s)." -ForegroundColor Green
+                Write-Host "  To activate: .\modloader.ps1 pack load $packName`n"
+            }
+
+            default {
+                Write-Host "  Unknown pack command: $subCommand" -ForegroundColor Red
+                Write-Host "  Available: create, list, show, delete, load, export, import" -ForegroundColor Yellow
+            }
+        }
+    }
+
+    default {
+        Write-Host "  Unknown command: $Command" -ForegroundColor Red
+        Show-Help
+    }
+}

@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""
+Brick Rigs Mod Loader
+Manages modpacks and enables sharing mod collections with friends.
+
+Usage:
+    python modloader.py <command> [options]
+
+Commands:
+    scan                Scan and list all available mods
+    list                List currently enabled mods
+    enable <mod>        Enable a mod (copy to ~mods folder)
+    disable <mod>       Disable a mod (remove from ~mods folder)
+    enable-all          Enable all discovered mods
+    disable-all         Disable all mods from ~mods
+    pack create <name>  Create a new modpack
+    pack list           List all saved modpacks
+    pack show <name>    Show mods in a modpack
+    pack delete <name>  Delete a modpack
+    pack load <name>    Load a modpack (enable its mods, disable others)
+    pack export <name>  Export modpack as a .zip for sharing
+    pack import <file>  Import a modpack from a .zip file
+"""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+GAME_DIR = Path(__file__).parent.resolve()
+MODS_DIR = GAME_DIR / "BrickRigs" / "Mods"
+UMODS_DIR = GAME_DIR / "BrickRigs" / "Content" / "Paks" / "~mods"
+DATA_DIR = GAME_DIR / ".modloader"
+PACKS_FILE = DATA_DIR / "packs.json"
+
+MOD_EXTENSIONS = {".pak", ".uplugin"}
+
+
+def ensure_dirs():
+    DATA_DIR.mkdir(exist_ok=True)
+    UMODS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_packs() -> dict:
+    if PACKS_FILE.exists():
+        with open(PACKS_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+
+def save_packs(packs: dict):
+    ensure_dirs()
+    with open(PACKS_FILE, "w") as f:
+        json.dump(packs, f, indent=2)
+
+
+def scan_mods() -> list[dict]:
+    mods = []
+    for mod_dir in sorted(MODS_DIR.iterdir()):
+        if not mod_dir.is_dir():
+            continue
+        info = {"name": mod_dir.name, "path": str(mod_dir), "pak": None, "uplugin": None}
+
+        uplugin = mod_dir / f"{mod_dir.name}.uplugin"
+        if uplugin.exists():
+            try:
+                with open(uplugin, "r") as f:
+                    meta = json.load(f)
+                info["uplugin"] = meta
+                info["author"] = meta.get("CreatedBy", "")
+                info["description"] = meta.get("Description", "")
+                info["version"] = meta.get("VersionName", "")
+            except (json.JSONDecodeError, KeyError):
+                pass
+
+        pak_dir = mod_dir / "Content" / "Paks" / "WindowsNoEditor"
+        if pak_dir.exists():
+            for pak_file in pak_dir.glob("*.pak"):
+                info["pak"] = str(pak_file)
+                break
+
+        if info["pak"] is None:
+            for pak_file in mod_dir.rglob("*.pak"):
+                info["pak"] = str(pak_file)
+                break
+
+        mods.append(info)
+    return mods
+
+
+def get_enabled_mods() -> set[str]:
+    enabled = set()
+    if UMODS_DIR.exists():
+        for f in UMODS_DIR.iterdir():
+            if f.suffix == ".pak":
+                enabled.add(f.stem)
+    return enabled
+
+
+def print_mod_table(mods: list[dict], enabled: set[str] = None):
+    if not mods:
+        print("  No mods found.")
+        return
+    max_name = max(len(m["name"]) for m in mods)
+    max_name = max(max_name, 4)
+    header = f"  {'Mod Name':<{max_name}}  {'Status':<10} {'Author':<20} {'Ver':<8}"
+    print(header)
+    print("  " + "-" * (max_name + 42))
+    for m in mods:
+        status = "ENABLED" if (enabled and m["name"] in enabled) else "disabled"
+        author = m.get("author", "") or ""
+        ver = m.get("version", "") or ""
+        marker = "*" if (enabled and m["name"] in enabled) else " "
+        print(f"{marker} {m['name']:<{max_name}}  {status:<10} {author:<20} {ver:<8}")
+
+
+def resolve_pak_name(mod_name: str) -> str | None:
+    """Find the actual pak filename for a mod name."""
+    mod_dir = MODS_DIR / mod_name
+    if not mod_dir.exists():
+        return None
+
+    pak_dir = mod_dir / "Content" / "Paks" / "WindowsNoEditor"
+    if pak_dir.exists():
+        for f in pak_dir.glob("*.pak"):
+            return f.name
+
+    for f in mod_dir.rglob("*.pak"):
+        return f.name
+    return None
+
+
+def enable_mod(mod_name: str) -> bool:
+    mod_dir = MODS_DIR / mod_name
+    if not mod_dir.exists():
+        print(f"  Error: Mod '{mod_name}' not found in {MODS_DIR}")
+        return False
+
+    pak_name = resolve_pak_name(mod_name)
+    if not pak_name:
+        print(f"  Error: No .pak file found for mod '{mod_name}'")
+        return False
+
+    dest = UMODS_DIR / pak_name
+    if dest.exists():
+        print(f"  Mod '{mod_name}' is already enabled.")
+        return True
+
+    src = mod_dir / "Content" / "Paks" / "WindowsNoEditor" / pak_name
+    if not src.exists():
+        for f in mod_dir.rglob(pak_name):
+            src = f
+            break
+
+    shutil.copy2(str(src), str(dest))
+    print(f"  Enabled: {mod_name}")
+    return True
+
+
+def disable_mod(mod_name: str) -> bool:
+    pak_name = resolve_pak_name(mod_name)
+    if not pak_name:
+        print(f"  Error: Cannot find pak for mod '{mod_name}'")
+        return False
+
+    dest = UMODS_DIR / pak_name
+    if dest.exists():
+        dest.unlink()
+        print(f"  Disabled: {mod_name}")
+        return True
+    else:
+        print(f"  Mod '{mod_name}' is not enabled.")
+        return False
+
+
+def cmd_scan(args):
+    mods = scan_mods()
+    enabled = get_enabled_mods()
+    print(f"\nDiscovered Mods ({len(mods)}):")
+    print_mod_table(mods, enabled)
+    print(f"\n  Enabled: {len(enabled)} | Total: {len(mods)}")
+    print(f"  Mods directory: {MODS_DIR}")
+    print(f"  Active folder:  {UMODS_DIR}\n")
+
+
+def cmd_list(args):
+    enabled = get_enabled_mods()
+    mods = scan_mods()
+    mod_lookup = {m["name"]: m for m in mods}
+    if not enabled:
+        print("\n  No mods currently enabled.\n")
+        return
+    print(f"\nEnabled Mods ({len(enabled)}):")
+    for name in sorted(enabled):
+        info = mod_lookup.get(name, {})
+        author = info.get("author", "") or ""
+        ver = info.get("version", "") or ""
+        extra = f" by {author}" if author else ""
+        extra += f" v{ver}" if ver else ""
+        print(f"  * {name}{extra}")
+    print()
+
+
+def cmd_enable(args):
+    for mod in args.mods:
+        enable_mod(mod)
+
+
+def cmd_disable(args):
+    for mod in args.mods:
+        disable_mod(mod)
+
+
+def cmd_enable_all(args):
+    mods = scan_mods()
+    count = 0
+    for m in mods:
+        if enable_mod(m["name"]):
+            count += 1
+    print(f"\n  {count} mod(s) enabled.")
+
+
+def cmd_disable_all(args):
+    enabled = get_enabled_mods()
+    for name in sorted(enabled):
+        disable_mod(name)
+    print(f"\n  {len(enabled)} mod(s) disabled.")
+
+
+def cmd_pack_create(args):
+    packs = load_packs()
+    name = args.name
+    if name in packs:
+        print(f"  Error: Pack '{name}' already exists. Use 'pack delete' first.")
+        return
+
+    mods = scan_mods()
+    enabled = get_enabled_mods()
+
+    packs[name] = {
+        "mods": sorted(enabled),
+        "created": "",
+        "description": args.description or "",
+    }
+
+    save_packs(packs)
+    print(f"\n  Created pack '{name}' with {len(enabled)} mod(s).")
+    if args.description:
+        print(f"  Description: {args.description}")
+    print()
+
+
+def cmd_pack_list(args):
+    packs = load_packs()
+    if not packs:
+        print("\n  No modpacks saved yet. Create one with: modloader.py pack create <name>\n")
+        return
+    print(f"\nSaved Modpacks ({len(packs)}):")
+    for name, info in sorted(packs.items()):
+        count = len(info.get("mods", []))
+        desc = info.get("description", "")
+        desc_str = f' - "{desc}"' if desc else ""
+        print(f"  {name:<30} {count:>3} mod(s){desc_str}")
+    print()
+
+
+def cmd_pack_show(args):
+    packs = load_packs()
+    name = args.name
+    if name not in packs:
+        print(f"  Error: Pack '{name}' not found.")
+        return
+    info = packs[name]
+    mods_list = info.get("mods", [])
+    desc = info.get("description", "")
+    print(f"\nModpack: {name}")
+    if desc:
+        print(f"Description: {desc}")
+    print(f"Mods ({len(mods_list)}):")
+    for m in mods_list:
+        print(f"  - {m}")
+    print()
+
+
+def cmd_pack_delete(args):
+    packs = load_packs()
+    name = args.name
+    if name not in packs:
+        print(f"  Error: Pack '{name}' not found.")
+        return
+    del packs[name]
+    save_packs(packs)
+    print(f"  Deleted pack '{name}'.")
+
+
+def cmd_pack_load(args):
+    packs = load_packs()
+    name = args.name
+    if name not in packs:
+        print(f"  Error: Pack '{name}' not found.")
+        return
+
+    info = packs[name]
+    mods_list = info.get("mods", [])
+
+    print(f"\nLoading pack '{name}' ({len(mods_list)} mod(s))...")
+
+    enabled = get_enabled_mods()
+    for m in enabled:
+        if m not in mods_list:
+            disable_mod(m)
+
+    count = 0
+    for m in mods_list:
+        if enable_mod(m):
+            count += 1
+
+    print(f"\n  Pack '{name}' loaded: {count} mod(s) enabled.\n")
+
+
+def cmd_pack_export(args):
+    packs = load_packs()
+    name = args.name
+    if name not in packs:
+        print(f"  Error: Pack '{name}' not found.")
+        return
+
+    info = packs[name]
+    mods_list = info.get("mods", [])
+    output = Path(args.output) if args.output else Path(f"{name}_modpack.zip")
+
+    print(f"\nExporting pack '{name}' to {output}...")
+
+    with zipfile.ZipFile(str(output), "w", zipfile.ZIP_DEFLATED) as zf:
+        pack_meta = {
+            "pack_name": name,
+            "description": info.get("description", ""),
+            "mods": [],
+        }
+
+        for mod_name in mods_list:
+            mod_dir = MODS_DIR / mod_name
+            if not mod_dir.exists():
+                print(f"  Warning: Mod '{mod_name}' directory not found, skipping.")
+                continue
+
+            pak_name = resolve_pak_name(mod_name)
+            if not pak_name:
+                print(f"  Warning: No pak for '{mod_name}', skipping.")
+                continue
+
+            pak_path = mod_dir / "Content" / "Paks" / "WindowsNoEditor" / pak_name
+            if not pak_path.exists():
+                for f in mod_dir.rglob(pak_name):
+                    pak_path = f
+                    break
+
+            if not pak_path.exists():
+                print(f"  Warning: Pak file not found for '{mod_name}', skipping.")
+                continue
+
+            arc_name = f"mods/{mod_name}/{pak_name}"
+            zf.write(str(pak_path), arc_name)
+            pack_meta["mods"].append(mod_name)
+            print(f"  Packed: {mod_name}")
+
+        zf.writestr("modpack.json", json.dumps(pack_meta, indent=2))
+
+    size_mb = output.stat().st_size / (1024 * 1024)
+    print(f"\n  Exported: {output} ({size_mb:.1f} MB)")
+    print(f"  Share this file with your friends!")
+    print(f"  They can import it with: python modloader.py pack import {output}\n")
+
+
+def cmd_pack_import(args):
+    import_path = Path(args.file)
+    if not import_path.exists():
+        print(f"  Error: File '{import_path}' not found.")
+        return
+
+    print(f"\nImporting modpack from {import_path}...")
+
+    with zipfile.ZipFile(str(import_path), "r") as zf:
+        meta_data = zf.read("modpack.json").decode("utf-8")
+        pack_meta = json.loads(meta_data)
+
+    pack_name = pack_meta.get("pack_name", import_path.stem)
+    description = pack_meta.get("description", "")
+    mods_list = pack_meta.get("mods", [])
+
+    print(f"  Pack name: {pack_name}")
+    if description:
+        print(f"  Description: {description}")
+    print(f"  Mods: {len(mods_list)}")
+
+    with zipfile.ZipFile(str(import_path), "r") as zf:
+        for mod_name in mods_list:
+            mod_dir = MODS_DIR / mod_name
+            mod_dir.mkdir(parents=True, exist_ok=True)
+
+            content_dir = mod_dir / "Content" / "Paks" / "WindowsNoEditor"
+            content_dir.mkdir(parents=True, exist_ok=True)
+
+            pak_entries = [e for e in zf.namelist() if e.startswith(f"mods/{mod_name}/") and e.endswith(".pak")]
+            for entry in pak_entries:
+                pak_filename = Path(entry).name
+                target = content_dir / pak_filename
+                with zf.open(entry) as src, open(str(target), "wb") as dst:
+                    dst.write(src.read())
+                print(f"  Extracted: {mod_name}/{pak_filename}")
+
+    packs = load_packs()
+    packs[pack_name] = {
+        "mods": mods_list,
+        "description": description,
+    }
+    save_packs(packs)
+
+    print(f"\n  Imported pack '{pack_name}' with {len(mods_list)} mod(s).")
+    print(f"  To activate it: python modloader.py pack load {pack_name}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Brick Rigs Mod Loader - Manage modpacks and share with friends"
+    )
+    subparsers = parser.add_subparsers(dest="command", help="Available commands")
+
+    subparsers.add_parser("scan", help="Scan and list all available mods")
+    subparsers.add_parser("list", help="List currently enabled mods")
+
+    p_enable = subparsers.add_parser("enable", help="Enable a mod")
+    p_enable.add_argument("mods", nargs="+", help="Mod name(s) to enable")
+
+    p_disable = subparsers.add_parser("disable", help="Disable a mod")
+    p_disable.add_argument("mods", nargs="+", help="Mod name(s) to disable")
+
+    subparsers.add_parser("enable-all", help="Enable all discovered mods")
+    subparsers.add_parser("disable-all", help="Disable all mods")
+
+    pack_parser = subparsers.add_parser("pack", help="Modpack management")
+    pack_sub = pack_parser.add_subparsers(dest="pack_command")
+
+    p_create = pack_sub.add_parser("create", help="Create a new modpack from enabled mods")
+    p_create.add_argument("name", help="Pack name")
+    p_create.add_argument("-d", "--description", default="", help="Pack description")
+
+    pack_sub.add_parser("list", help="List all saved modpacks")
+
+    p_show = pack_sub.add_parser("show", help="Show mods in a modpack")
+    p_show.add_argument("name", help="Pack name")
+
+    p_delete = pack_sub.add_parser("delete", help="Delete a modpack")
+    p_delete.add_argument("name", help="Pack name")
+
+    p_load = pack_sub.add_parser("load", help="Load a modpack (enable its mods)")
+    p_load.add_argument("name", help="Pack name")
+
+    p_export = pack_sub.add_parser("export", help="Export modpack as .zip for sharing")
+    p_export.add_argument("name", help="Pack name")
+    p_export.add_argument("-o", "--output", default="", help="Output .zip path")
+
+    p_import = pack_sub.add_parser("import", help="Import a modpack from a .zip file")
+    p_import.add_argument("file", help="Path to .zip file")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        return
+
+    ensure_dirs()
+
+    commands = {
+        "scan": cmd_scan,
+        "list": cmd_list,
+        "enable": cmd_enable,
+        "disable": cmd_disable,
+        "enable-all": cmd_enable_all,
+        "disable-all": cmd_disable_all,
+    }
+
+    if args.command == "pack":
+        if not args.pack_command:
+            pack_parser.print_help()
+            return
+        pack_commands = {
+            "create": cmd_pack_create,
+            "list": cmd_pack_list,
+            "show": cmd_pack_show,
+            "delete": cmd_pack_delete,
+            "load": cmd_pack_load,
+            "export": cmd_pack_export,
+            "import": cmd_pack_import,
+        }
+        func = pack_commands.get(args.pack_command)
+        if func:
+            func(args)
+        else:
+            pack_parser.print_help()
+    else:
+        func = commands.get(args.command)
+        if func:
+            func(args)
+        else:
+            parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
